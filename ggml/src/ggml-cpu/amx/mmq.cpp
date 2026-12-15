@@ -1342,18 +1342,25 @@ struct tinygemm_kernel_avx<float, ggml_fp16_t, float, BLOCK_M, BLOCK_N, BLOCK_K>
 // re-organize in the format {NB, KB, TILE_SIZE}:
 #define PACKED_INDEX(n, k, KB, tile_size) (n * KB + k) * tile_size
 
+// packs n_mat matrices of {N, K} stored back to back (the experts of a MUL_MAT_ID weight),
+// each one into its own {NB, KB, TILE_SIZE} block of N * get_row_size<TB, BLOCK_K>(K) bytes
 template<typename TB, int BLOCK_K>
-void convert_B_packed_format(void * RESTRICT packed_B, const TB * RESTRICT B, int N, int K) {
+void convert_B_packed_format(void * RESTRICT packed_B, const TB * RESTRICT B, int N, int K, int n_mat) {
     const int NB = N / TILE_N;
     const int KB = K / BLOCK_K;
     const int TILE_SIZE = get_tile_size<TB>();
+    const size_t packed_mat_size = (size_t) N * get_row_size<TB, BLOCK_K>(K);
 
-    // parallel on NB should be enough
-    parallel_for(NB, [&](int begin, int end) {
-        for (int n = begin; n < end; ++n) {
+    // a single parallel region over all the matrices, as each one starts new threads
+    parallel_for(n_mat * NB, [&](int begin, int end) {
+        for (int i = begin; i < end; ++i) {
+            const int mat = i / NB;
+            const int n   = i % NB;
+            char     * packed_mat = (char *) packed_B + mat * packed_mat_size;
+            const TB * B_mat      = B + (size_t) mat * N * KB;
             for (int k = 0; k < KB; ++k) {
                 int n0 = n * TILE_N;
-                pack_B((char *)packed_B + PACKED_INDEX(n, k, KB, TILE_SIZE), &B[n0 * KB + k], KB);
+                pack_B(packed_mat + PACKED_INDEX(n, k, KB, TILE_SIZE), &B_mat[n0 * KB + k], KB);
             }
         }
     });
@@ -2269,13 +2276,14 @@ size_t ggml_backend_amx_get_alloc_size(const struct ggml_tensor * tensor) {
 
     const int K = tensor->ne[0]; // ne0: in_features
     const int N = tensor->ne[1]; // ne1: out_features
+    const int64_t n_mat = tensor->ne[2] * tensor->ne[3]; // ne2: experts of a MUL_MAT_ID weight
 
     auto get_tensor_size = [&] {
         size_t row_size_B{0};
         GGML_DISPATCH_QTYPES(TYPE, [&] {
             row_size_B = get_row_size<type, blck_size>(K);
         });
-        return N * row_size_B;
+        return n_mat * N * row_size_B;
     };
 
     if (qtype_has_amx_kernels(TYPE)) {
@@ -2294,9 +2302,10 @@ void ggml_backend_amx_convert_weight(struct ggml_tensor * tensor, const void * d
 
     const int K = tensor->ne[0]; // ne0: in_features
     const int N = tensor->ne[1]; // ne1: out_features
+    const int n_mat = tensor->ne[2] * tensor->ne[3];
 
     GGML_DISPATCH_QTYPES(TYPE, [&] {
-        convert_B_packed_format<type, blck_size>((void *)((char *)tensor->data + offset), (const type *)data, N, K);
+        convert_B_packed_format<type, blck_size>((void *)((char *)tensor->data + offset), (const type *)data, N, K, n_mat);
     });
 }
 
@@ -2307,6 +2316,53 @@ inline int64_t ggml_batch_offset(const ggml_tensor * t, int64_t batch_idx, int64
     return i3 * t->nb[3] + i2 * t->nb[2];
 }
 
+// MUL_MAT_ID work space: the rows of src1 are quantized grouped by expert, so that the rows
+// of each expert are contiguous and the dense kernels can be used on them as is
+struct mmid_row {
+    int32_t i1; // slot in ids (row of dst)
+    int32_t i2; // token (row of ids)
+};
+
+struct mmid_wdata {
+    int64_t  * row_offs;  // [n_as + 1] first grouped row of each expert
+    int64_t  * item_offs; // [n_as + 1] first work item of each expert
+    int64_t  * cursor;    // [n_as]     fill position of each expert while grouping
+    mmid_row * rows;      // [n_ids * n_tokens] grouped rows
+    char     * A;         // [n_ids * n_tokens][row_size_A] quantized grouped rows
+};
+
+// returns the work space size; the pointers are set when base is not null
+static size_t mmid_wdata_init(const struct ggml_tensor * dst, size_t row_size_A, char * base, mmid_wdata * w) {
+    const struct ggml_tensor * ids = dst->src[2];
+
+    const int64_t n_as   = dst->src[0]->ne[2];
+    const int64_t n_rows = ids->ne[0] * ids->ne[1];
+
+    size_t size = 0;
+    auto alloc = [&](size_t n, size_t align) {
+        size = GGML_PAD(size, align);
+        char * p = base ? base + size : nullptr;
+        size += n;
+        return p;
+    };
+
+    char * row_offs  = alloc((n_as + 1) * sizeof(int64_t), sizeof(int64_t));
+    char * item_offs = alloc((n_as + 1) * sizeof(int64_t), sizeof(int64_t));
+    char * cursor    = alloc(n_as * sizeof(int64_t), sizeof(int64_t));
+    char * rows      = alloc(n_rows * sizeof(mmid_row), sizeof(int64_t));
+    char * A         = alloc(n_rows * row_size_A, 64);
+
+    if (base) {
+        w->row_offs  = (int64_t *)  row_offs;
+        w->item_offs = (int64_t *)  item_offs;
+        w->cursor    = (int64_t *)  cursor;
+        w->rows      = (mmid_row *) rows;
+        w->A         = A;
+    }
+
+    return size;
+}
+
 size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
     struct ggml_tensor * src0 = dst->src[0];
 
@@ -2315,6 +2371,15 @@ size_t ggml_backend_amx_desired_wsize(const struct ggml_tensor * dst) {
     const bool is_floating_type = TYPE == GGML_TYPE_F16;
     if (is_floating_type) {
         return 0;
+    }
+
+    if (dst->op == GGML_OP_MUL_MAT_ID) {
+        size_t desired_wsize = 0;
+        GGML_DISPATCH_QTYPES(TYPE, [&] {
+            const size_t row_size_A = src0->ne[0] / blck_size * sizeof(vec_dot_type);
+            desired_wsize = mmid_wdata_init(dst, row_size_A, nullptr, nullptr);
+        });
+        return desired_wsize;
     }
 
     const int M = dst->ne[1];
@@ -2503,6 +2568,142 @@ void ggml_backend_amx_mul_mat(const ggml_compute_params * params, struct ggml_te
                     wdata_batch + mb_start * row_size_A,
                     (const char *)src0->data + src0_offset + PACKED_INDEX(nb * 2, 0, KB, TILE_SIZE),
                     (float *)((char *) dst->data + dst_offset) + mb_start * ldc + nb_start, ldc);
+            }
+        });
+    });
+}
+
+// NB: indirect (MoE) gemm with Intel AMX
+//
+// src0: experts in shape of {n_as, N, K}, quantized, each expert packed as in mul_mat
+// src1: input   in shape of {n_tokens, ne11, K}, float32, ne11 is 1 or n_ids
+// ids:  experts in shape of {n_tokens, n_ids}, int32, -1 skips the slot
+// dst:  output  in shape of {n_tokens, n_ids, N}, float32
+//
+// for each token t and slot s: dst[t, s] = src1[t, s % ne11] @ src0[ids[t, s]].T
+//
+void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const struct ggml_tensor * ids  = dst->src[2];
+
+    const enum ggml_type TYPE = src0->type;
+
+    const int K = src0->ne[0];
+    const int N = src0->ne[1];
+    const int n_as = src0->ne[2];
+
+    const int64_t n_ids    = ids->ne[0];
+    const int64_t n_tokens = ids->ne[1];
+    const int64_t ne11     = src1->ne[1];
+
+    GGML_DISPATCH_QTYPES(TYPE, [&] {
+        const int KB = K / blck_size;
+        const int TILE_SIZE = get_tile_size<type>();
+        const size_t row_size_A = KB * sizeof(vec_dot_type);
+        const size_t packed_mat_size = (size_t) N * get_row_size<type, blck_size>(K);
+
+        // a work item is BLOCK_M grouped rows of one expert times BLOCK_N columns
+        constexpr int BLOCK_M = TILE_M * 2;
+        constexpr int BLOCK_N = TILE_N * 2;
+        const int NB = N / BLOCK_N;
+
+        mmid_wdata w;
+        const size_t desired_wsize = mmid_wdata_init(dst, row_size_A, (char *) params->wdata, &w);
+        if (params->wsize < desired_wsize) {
+            GGML_ABORT("insufficient work space size");
+        }
+
+        auto dst_row = [&](const mmid_row & row) {
+            return (float *) ((char *) dst->data + row.i1 * dst->nb[1] + row.i2 * dst->nb[2]);
+        };
+
+        // group the rows by expert (counting sort), zero the rows of the skipped slots
+        if (params->ith == 0) {
+            memset(w.row_offs, 0, (n_as + 1) * sizeof(int64_t));
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                for (int64_t s = 0; s < n_ids; ++s) {
+                    const int32_t e = *(const int32_t *) ((const char *) ids->data + t * ids->nb[1] + s * ids->nb[0]);
+                    GGML_ASSERT(e == -1 || (e >= 0 && e < n_as));
+                    if (e == -1) {
+                        memset(dst_row({ (int32_t) s, (int32_t) t }), 0, N * sizeof(float));
+                        continue;
+                    }
+                    w.row_offs[e + 1]++;
+                }
+            }
+            for (int e = 0; e < n_as; ++e) {
+                w.row_offs[e + 1] += w.row_offs[e];
+                w.cursor[e] = w.row_offs[e];
+            }
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                for (int64_t s = 0; s < n_ids; ++s) {
+                    const int32_t e = *(const int32_t *) ((const char *) ids->data + t * ids->nb[1] + s * ids->nb[0]);
+                    if (e != -1) {
+                        w.rows[w.cursor[e]++] = { (int32_t) s, (int32_t) t };
+                    }
+                }
+            }
+            w.item_offs[0] = 0;
+            for (int e = 0; e < n_as; ++e) {
+                const int64_t MB = div_up(w.row_offs[e + 1] - w.row_offs[e], (int64_t) BLOCK_M);
+                w.item_offs[e + 1] = w.item_offs[e] + MB * NB;
+            }
+        }
+
+        ggml_barrier(params->threadpool);
+
+        // quantize the grouped rows; with ne11 == 1 a token is quantized once for each of its experts
+        parallel_for_ggml(params, (int) w.row_offs[n_as], [&](int begin, int end) {
+            for (int r = begin; r < end; ++r) {
+                const mmid_row & row = w.rows[r];
+                const float * A_row = (const float *) ((const char *) src1->data + (row.i1 % ne11) * src1->nb[1] + row.i2 * src1->nb[2]);
+                from_float<vec_dot_type>(A_row, w.A + r * row_size_A, K);
+            }
+        });
+
+        ggml_barrier(params->threadpool);
+
+        // the work items of all the experts are split over all the threads
+        parallel_for_ggml(params, (int) w.item_offs[n_as], [&](int begin, int end) {
+            if (begin >= end) {
+                return;
+            }
+
+            ggml_tile_config_init();
+
+            alignas(64) float C[BLOCK_M * BLOCK_N];
+
+            // expert of the first item, then follow the items in order
+            int e = std::upper_bound(w.item_offs, w.item_offs + n_as + 1, (int64_t) begin) - w.item_offs - 1;
+
+            for (int i = begin; i < end; ++i) {
+                while (w.item_offs[e + 1] <= i) {
+                    e++;
+                }
+                const int64_t j  = i - w.item_offs[e];
+                const int     mb = j / NB;
+                const int     nb = j % NB;
+
+                const int64_t r0 = w.row_offs[e] + mb * BLOCK_M;
+                const int     m  = std::min((int64_t) BLOCK_M, w.row_offs[e + 1] - r0);
+
+                const char * A = w.A + r0 * row_size_A;
+                const char * B = (const char *) src0->data + e * packed_mat_size + PACKED_INDEX(nb * 2, 0, KB, TILE_SIZE);
+
+                if (m == 1) {
+                    // single row: avx512-vnni straight into dst
+                    tinygemm_kernel_vnni<vec_dot_type, type, float, 1, BLOCK_N, blck_size>::apply(
+                        KB, A, B, dst_row(w.rows[r0]) + nb * BLOCK_N, N);
+                    continue;
+                }
+
+                tinygemm_kernel_amx<vec_dot_type, type, float, blck_size>(m, BLOCK_N, KB, A, B, C, BLOCK_N);
+
+                // scatter the rows back to their (slot, token) in dst
+                for (int r = 0; r < m; ++r) {
+                    memcpy(dst_row(w.rows[r0 + r]) + nb * BLOCK_N, C + r * BLOCK_N, BLOCK_N * sizeof(float));
+                }
             }
         });
     });
