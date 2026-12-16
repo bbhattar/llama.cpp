@@ -27,6 +27,7 @@
 		ICON_CLASS_DEFAULT,
 		ICON_CLASS_SM,
 		ICON_CLASS_XS,
+		SETTINGS_DIALOG_MAX_WIDTH,
 		SETTINGS_SEARCH_TEXT,
 		SETTINGS_SECTION_SLUGS,
 		settingsChatSections,
@@ -597,7 +598,7 @@
 {/snippet}
 
 {#snippet search()}
-	<div class="border-b border-border/30 px-4 py-3 dark:border-border/20">
+	<div class="border-b border-divider px-4 py-3">
 		<div class="flex items-center gap-2">
 			<input
 				bind:this={inputRef}
@@ -632,7 +633,7 @@
 
 	{#if selectedModel}
 		<!-- the picked repo stays in sight; picking it again goes back to the results -->
-		<div class="border-b border-border/30 p-2 dark:border-border/20" role="listbox">
+		<div class="border-b border-divider p-2" role="listbox">
 			{@render row({ ...selectedModel, run: clearSelectedModel }, null, true)}
 		</div>
 
@@ -721,7 +722,7 @@
 	{/if}
 
 	<div
-		class="flex items-center gap-5 border-t border-border/30 px-4 py-2.5 text-caption text-muted-foreground max-md:hidden dark:border-border/20"
+		class="flex items-center gap-5 border-t border-divider px-4 py-2.5 text-caption text-muted-foreground max-md:hidden"
 	>
 		{#if selectedModel}
 			{@render hint('Back', ['Esc'])}
@@ -738,7 +739,7 @@
 <!-- like every dialog, a phone shows it full screen -->
 <Dialog.Root onOpenChange={handleOpenChange} {open}>
 	<Dialog.Content
-		class="top-[12%] flex h-[min(36rem,76dvh)]! w-full max-w-3xl! md:w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0"
+		class="top-[12%] flex h-[min(36rem,76dvh)]! w-full {SETTINGS_DIALOG_MAX_WIDTH.WITHOUT_MENU} md:w-[calc(100%-2rem)] translate-y-0 flex-col gap-0 overflow-hidden rounded-xl p-0"
 		onEscapeKeydown={(event) => {
 			// Esc steps back from a picked repo, then from a single category, before it closes
 			if (!selectedModel && !expandedSection) return;
