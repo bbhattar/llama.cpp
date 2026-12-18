@@ -4,7 +4,8 @@
 // test-backend-ops never allocates weights in an extra buffer type, so the kernels behind
 // them are not covered there. Cases an extra buffer type does not support are skipped.
 //
-// usage: test-cpu-extra-bufts [-b <buft name>] [-t <n_threads>] [-v]
+// usage: test-cpu-extra-bufts [-b <buft name>] [-t <n_threads>] [-v] [--bench]
+// --bench times MUL_MAT_ID decode (one token) with Qwen3-30B-A3B-like expert shapes instead
 
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -296,6 +297,70 @@ static void test_mul_mat_id(ggml_backend_t backend, ggml_backend_buffer_type_t b
     ggml_free(ctx);
 }
 
+// MUL_MAT_ID decode timing: one token, n_layers independent expert weights and fresh routing at
+// every iteration, so that the experts are read from memory, not from the LLC, as in a model
+static void bench_mul_mat_id_decode(ggml_backend_t backend, ggml_backend_buffer_type_t buft, ggml_type type,
+                                    int64_t K, int64_t N, int64_t n_expert, int64_t n_used, int64_t n_b,
+                                    int n_layers, int n_iter) {
+    std::mt19937 rng(42);
+    ggml_init_params ip = { (4*n_layers + 4)*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+
+    std::vector<ggml_tensor *> as(n_layers), ids(n_layers);
+    ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, n_b, 1);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    std::vector<ggml_backend_buffer_t> bufs;
+    for (int l = 0; l < n_layers; ++l) {
+        as[l]  = ggml_new_tensor_3d(ctx, type, K, N, n_expert);
+        ids[l] = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, 1);
+        ggml_tensor * out = ggml_mul_mat_id(ctx, as[l], b, ids[l]);
+        ggml_build_forward_expand(gf, out);
+        bufs.push_back(alloc_in_buft(buft, as[l]));
+        if (!bufs.back() || !ggml_backend_dev_supports_op(ggml_backend_get_device(backend), out)) {
+            printf("  %s: not supported\n", ggml_type_name(type));
+            for (auto * bb : bufs) ggml_backend_buffer_free(bb);
+            ggml_free(ctx);
+            return;
+        }
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+
+    // the same weights in every layer, quantized once
+    const std::vector<uint8_t> aq = quantize(type, rand_f32(rng, K*N*n_expert), N*n_expert, K);
+    for (int l = 0; l < n_layers; ++l) {
+        ggml_backend_tensor_set(as[l], aq.data(), 0, aq.size());
+    }
+    std::vector<std::vector<int32_t>> id_sets((n_iter + 1) * n_layers);
+    for (auto & idv : id_sets) {
+        idv = make_ids(rng, n_expert, n_used, 1, ROUTING_BALANCED);
+    }
+    auto set_ids = [&](int iter) {
+        for (int l = 0; l < n_layers; ++l) {
+            const auto & idv = id_sets[iter * n_layers + l];
+            ggml_backend_tensor_set(ids[l], idv.data(), 0, idv.size()*sizeof(int32_t));
+        }
+    };
+    const std::vector<float> bv = rand_f32(rng, K*n_b);
+    ggml_backend_tensor_set(b, bv.data(), 0, bv.size()*sizeof(float));
+
+    cpu_set_use_ref(backend, false);
+    set_ids(n_iter);
+    ggml_backend_graph_compute(backend, gf); // warm-up
+    const int64_t t0 = ggml_time_us();
+    for (int i = 0; i < n_iter; ++i) {
+        set_ids(i);
+        ggml_backend_graph_compute(backend, gf);
+    }
+    const double us = (double) (ggml_time_us() - t0) / ((double) n_iter * n_layers);
+    const double gbs = (double) n_used * N * ggml_row_size(type, K) / (us * 1e3);
+    printf("  %-6s K=%5lld N=%5lld n_used=%lld: %8.2f us/op  %7.1f GB/s (expert weights)\n",
+           ggml_type_name(type), (long long) K, (long long) N, (long long) n_used, us, gbs);
+
+    ggml_backend_buffer_free(buf);
+    for (auto * bb : bufs) ggml_backend_buffer_free(bb);
+    ggml_free(ctx);
+}
+
 static void test_buft(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
     printf("Testing %s\n", ggml_backend_buft_name(buft));
 
@@ -321,6 +386,8 @@ static void test_buft(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
             test_mul_mat_id(backend, buft, type, 256, 128, 16, 4, 1, n_tokens, ROUTING_BALANCED);
             test_mul_mat_id(backend, buft, type, 256, 128, 16, 4, 4, n_tokens, ROUTING_BALANCED);
         }
+        // decode with N not a multiple of the column blocks of single row experts
+        test_mul_mat_id(backend, buft, type, 256, 160, 16, 4, 1, 1, ROUTING_BALANCED);
         test_mul_mat_id(backend, buft, type, 256, 128, 16, 4, 1, 64, ROUTING_SKEWED);
         test_mul_mat_id(backend, buft, type, 256, 128, 16, 4, 4, 64, ROUTING_HOLES);
         // Qwen3-30B-A3B-like expert shapes: 128 experts, 8 used, ffn 768, embd 2048
@@ -335,6 +402,7 @@ static void test_buft(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
 int main(int argc, char ** argv) {
     const char * buft_filter = nullptr;
     int n_threads = 4;
+    bool bench = false;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) {
@@ -343,8 +411,10 @@ int main(int argc, char ** argv) {
             n_threads = atoi(argv[++i]);
         } else if (strcmp(argv[i], "-v") == 0) {
             verbose = true;
+        } else if (strcmp(argv[i], "--bench") == 0) {
+            bench = true;
         } else {
-            fprintf(stderr, "usage: %s [-b <buft name>] [-t <n_threads>] [-v]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-b <buft name>] [-t <n_threads>] [-v] [--bench]\n", argv[0]);
             return 1;
         }
     }
@@ -370,6 +440,14 @@ int main(int argc, char ** argv) {
     }
     for (auto * buft : bufts) {
         if (buft_filter && strcmp(buft_filter, ggml_backend_buft_name(buft)) != 0) {
+            continue;
+        }
+        if (bench) {
+            printf("Bench %s, %d threads\n", ggml_backend_buft_name(buft), n_threads);
+            for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+                bench_mul_mat_id_decode(backend, buft, type, 2048,  768, 128, 8, 1, 16, 200); // gate / up
+                bench_mul_mat_id_decode(backend, buft, type,  768, 2048, 128, 8, 8, 16, 200); // down
+            }
             continue;
         }
         test_buft(backend, buft);

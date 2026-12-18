@@ -2300,6 +2300,7 @@ struct mmid_row {
 };
 
 struct mmid_wdata {
+    int64_t  * block_n_1; // [1]        columns of a work item of a single row expert
     int64_t  * row_offs;  // [n_as + 1] first grouped row of each expert
     int64_t  * item_offs; // [n_as + 1] first work item of each expert
     int64_t  * cursor;    // [n_as]     fill position of each expert while grouping
@@ -2322,6 +2323,7 @@ static size_t mmid_wdata_init(const struct ggml_tensor * dst, size_t row_size_A,
         return p;
     };
 
+    char * block_n_1 = alloc(sizeof(int64_t), sizeof(int64_t));
     char * row_offs  = alloc((n_as + 1) * sizeof(int64_t), sizeof(int64_t));
     char * item_offs = alloc((n_as + 1) * sizeof(int64_t), sizeof(int64_t));
     char * cursor    = alloc(n_as * sizeof(int64_t), sizeof(int64_t));
@@ -2329,6 +2331,7 @@ static size_t mmid_wdata_init(const struct ggml_tensor * dst, size_t row_size_A,
     char * A         = alloc(n_rows * row_size_A, 64);
 
     if (base) {
+        w->block_n_1 = (int64_t *)  block_n_1;
         w->row_offs  = (int64_t *)  row_offs;
         w->item_offs = (int64_t *)  item_offs;
         w->cursor    = (int64_t *)  cursor;
@@ -2579,7 +2582,8 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
         const size_t row_size_A = KB * sizeof(vec_dot_type);
         const size_t packed_mat_size = (size_t) N * get_row_size<type, blck_size>(K);
 
-        // a work item is BLOCK_M grouped rows of one expert times BLOCK_N columns
+        // a work item is BLOCK_M grouped rows of one expert times BLOCK_N columns,
+        // or for an expert with a single row (decode), *w.block_n_1 columns of that row
         constexpr int BLOCK_M = TILE_M * 2;
         constexpr int BLOCK_N = TILE_N * 2;
         const int NB = N / BLOCK_N;
@@ -2620,10 +2624,27 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
                     }
                 }
             }
+            // single row experts are memory bound: wider blocks stream the weights better, but too
+            // few blocks leave threads idle. Take the width that gives the fewest columns to the
+            // busiest thread, the widest on a tie
+            int64_t n_single = 0;
+            for (int e = 0; e < n_as; ++e) {
+                n_single += w.row_offs[e + 1] - w.row_offs[e] == 1;
+            }
+            int64_t best_cols = INT64_MAX;
+            for (int64_t cols : { 128, 96, 64, 32 }) {
+                const int64_t max_cols = div_up(n_single * div_up((int64_t) N, cols), (int64_t) params->nth) * cols;
+                if (max_cols < best_cols) {
+                    best_cols = max_cols;
+                    *w.block_n_1 = cols;
+                }
+            }
+
             w.item_offs[0] = 0;
             for (int e = 0; e < n_as; ++e) {
-                const int64_t MB = div_up(w.row_offs[e + 1] - w.row_offs[e], (int64_t) BLOCK_M);
-                w.item_offs[e + 1] = w.item_offs[e] + MB * NB;
+                const int64_t cnt = w.row_offs[e + 1] - w.row_offs[e];
+                const int64_t n_items = cnt == 1 ? div_up((int64_t) N, *w.block_n_1) : div_up(cnt, (int64_t) BLOCK_M) * NB;
+                w.item_offs[e + 1] = w.item_offs[e] + n_items;
             }
         }
 
@@ -2658,6 +2679,26 @@ void ggml_backend_amx_mul_mat_id(const ggml_compute_params * params, struct ggml
                     e++;
                 }
                 const int64_t j  = i - w.item_offs[e];
+
+                if (w.row_offs[e + 1] - w.row_offs[e] == 1) {
+                    // single row expert: wider avx512-vnni blocks straight into dst
+                    const int n0    = j * *w.block_n_1;
+                    const int ncols = std::min((int) *w.block_n_1, N - n0);
+
+                    const char * A = w.A + w.row_offs[e] * row_size_A;
+                    const char * B = (const char *) src0->data + e * packed_mat_size + PACKED_INDEX(n0 / TILE_N, 0, KB, TILE_SIZE);
+                    float      * C_row = dst_row(w.rows[w.row_offs[e]]) + n0;
+
+                    switch (ncols) {
+                        case 128: tinygemm_kernel_vnni<vec_dot_type, type, float, 1, 128, blck_size>::apply(KB, A, B, C_row, N); break;
+                        case  96: tinygemm_kernel_vnni<vec_dot_type, type, float, 1,  96, blck_size>::apply(KB, A, B, C_row, N); break;
+                        case  64: tinygemm_kernel_vnni<vec_dot_type, type, float, 1,  64, blck_size>::apply(KB, A, B, C_row, N); break;
+                        case  32: tinygemm_kernel_vnni<vec_dot_type, type, float, 1,  32, blck_size>::apply(KB, A, B, C_row, N); break;
+                        default: GGML_ABORT("unexpected column block size %d", ncols);
+                    }
+                    continue;
+                }
+
                 const int     mb = j / NB;
                 const int     nb = j % NB;
 
