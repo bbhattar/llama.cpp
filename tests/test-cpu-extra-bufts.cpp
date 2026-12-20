@@ -378,8 +378,8 @@ static void test_buft(ggml_backend_t backend, ggml_backend_buffer_type_t buft) {
             test_mul_mat(backend, buft, type, 256, 128, M);
         }
         test_mul_mat(backend, buft, type, 2048, 768, 64);
-        // batched src1 over a 2D weight (broadcast)
-        test_mul_mat(backend, buft, type, 256, 128, 16, 1, 4);
+        // batched 3D weight
+        test_mul_mat(backend, buft, type, 256, 128, 16, 2, 2);
 
         // MoE: gate/up (b broadcast over the selected experts) and down (one b row per slot)
         for (int64_t n_tokens : { 1, 2, 7, 33, 256 }) {
