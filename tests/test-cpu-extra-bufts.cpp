@@ -444,7 +444,7 @@ int main(int argc, char ** argv) {
         }
         if (bench) {
             printf("Bench %s, %d threads\n", ggml_backend_buft_name(buft), n_threads);
-            for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0 }) {
+            for (ggml_type type : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K }) {
                 bench_mul_mat_id_decode(backend, buft, type, 2048,  768, 128, 8, 1, 16, 200); // gate / up
                 bench_mul_mat_id_decode(backend, buft, type,  768, 2048, 128, 8, 8, 16, 200); // down
             }
